@@ -29,7 +29,8 @@ import { isDiscontinuedRecipe } from '../../helpers/discontinued-recipes';
 import { SERVER_NOT_LOADED } from '../../config';
 import { userDataRecipesPath } from '../../environment-remote';
 import { asarRecipesPath } from '../../helpers/asar-helpers';
-import apiBase from '../apiBase';
+import { withLocalServerToken } from '../../helpers/local-server-icon';
+import apiBase, { localServerToken, needsToken } from '../apiBase';
 import {
   prepareAuthRequest,
   prepareLocalToken,
@@ -603,11 +604,28 @@ export default class ServerApi {
   }
 
   _mapRecipePreviewModel(recipes: IRecipePreview[]) {
+    const localServer = (window as any).ferdium?.stores?.requests;
+
     return recipes
       .filter(recipe => !isDiscontinuedRecipe(recipe))
       .map(recipe => {
         try {
-          return new RecipePreviewModel(recipe);
+          const preview = new RecipePreviewModel(recipe);
+
+          // Catalog previews come from the bundle with URLs on the internal
+          // server, which only answers icons that carry the local token.
+          if (preview.icons?.svg) {
+            preview.icons = {
+              ...preview.icons,
+              svg: withLocalServerToken(preview.icons.svg, {
+                isLocal: needsToken(),
+                origin: localServer?.localServerOrigin,
+                token: localServerToken(),
+              })!,
+            };
+          }
+
+          return preview;
         } catch (error) {
           console.error(error);
           return null;
