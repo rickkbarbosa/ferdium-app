@@ -1,12 +1,20 @@
 #!/usr/bin/env bash
 # Build do app macOS arm64 + DMG a partir do Linux, com o binding nativo do sqlite3
 # no caminho exato que o @mapbox/node-pre-gyp procura no Darwin ({libc} = unknown)
-# E indexado no app.asar.
+# E indexado pelo proprio electron-builder.
 #
-# Por que isso importa: o shim de asar do Electron so enxerga o que esta no indice
-# do app.asar. Copiar o prebuilt para app.asar.unpacked depois do pack deixa o
-# arquivo invisivel -> require('sqlite3') falha -> AdonisJS nao sobe -> a UI mostra
-# "Could not load services and user information" / "Could not load your workspaces".
+# Armadilhas que este script resolve:
+#   1. O shim de asar do Electron so enxerga o que esta no INDICE do app.asar: copiar o
+#      prebuilt para app.asar.unpacked depois do pack nao serve.
+#   2. NAO reescrever o header do app.asar depois do pack. O header do electron-builder
+#      e canonico (pickle proprio + eventual asar integrity do fuse). Reescrever a mao
+#      quebra esse formato e o Electron aborta no bootstrap (SIGTRAP, "crash" no mac).
+#      Por isso este script faz o electron-builder indexar o diretorio certo direto.
+#   3. NAO escrever dentro do .app depois de assinar (invalida o selo CodeResources
+#      e o macOS recusa como "damaged").
+#
+# Ordem obrigatoria: pre-pousar binding -> build (npmRebuild off, electron-builder
+# indexa o diretorio certo) -> verificar -> assinar -> conferir selo -> DMG -> re-checar.
 #
 # uso (dentro do container ferdium-build-image, /work = pasta do projeto ferdium):
 #   bash ferdium-app/build-helpers/build-mac-arm64.sh
@@ -22,8 +30,6 @@ APP="$REPO/$OUTDIR/mac-arm64/Ferdium.app"
 export npm_config_engine_strict=false
 export ELECTRON_CACHE=/work/.cache/electron
 export CSC_IDENTITY_AUTO_DISCOVERY=false
-export npm_config_arch=arm64
-export npm_config_platform=darwin
 
 VERSION=$(node -p "require('$REPO/package.json').version")
 echo "=== versao: $VERSION"
@@ -38,25 +44,35 @@ fi
 file "$CACHE/$BIN_NAME/node_sqlite3.node"
 
 cd "$REPO"
-echo "=== pre-pousa o binding no node_modules (smartUnpack indexa o diretorio certo)"
+echo "=== pre-pousa o binding no node_modules (electron-builder indexa o diretorio certo)"
 DEST="node_modules/sqlite3/lib/binding/$BIN_NAME"
 mkdir -p "$DEST"
 cp "$CACHE/$BIN_NAME/node_sqlite3.node" "$DEST/node_sqlite3.node"
+# remove diretorios darwin com nome errado remanescentes de builds anteriores
+for d in node_modules/sqlite3/lib/binding/napi-v6-darwin-*; do
+  [ -e "$d" ] || continue
+  [ "$(basename "$d")" = "$BIN_NAME" ] && continue
+  rm -rf "$d"
+  echo "removido do node_modules: $(basename "$d")"
+done
 
+# @electron/rebuild roda node-pre-gyp com platform=darwin + libc detectado no host
+# (glibc no Linux) e recria o diretorio errado napi-v6-darwin-glibc-arm64, apagando o
+# nosso. Desligamos o rebuild: o prebuilt oficial ja esta no lugar certo e nao precisa
+# de recompilacao.
 rm -rf "$REPO/$OUTDIR"
-echo "=== build do app (mac dir arm64)"
-pnpm build --mac dir --arm64 -c.directories.output="$OUTDIR"
+echo "=== build do app (mac dir arm64, npmRebuild off)"
+pnpm build --mac dir --arm64 -c.directories.output="$OUTDIR" -c.npmRebuild=false
 
-echo "=== corrige/garante o indice do app.asar (ANTES de assinar)"
-python3 build-helpers/mac-sqlite-binding.py "$APP" "$CACHE/$BIN_NAME/node_sqlite3.node"
-echo "=== verifica bundle (pre-assinatura)"
+# Nada de reescrever o header: so verificar que o electron-builder indexou o caminho
+# certo. Se nao indexou, o build FALHA aqui (em vez de tentar remendar o header).
+echo "=== verifica indice/binding (portao)"
 python3 build-helpers/verify-mac-bundle.py "$APP"
 
 echo "=== assinatura ad-hoc"
 rcodesign sign "$APP"
 
-# Daqui para frente NADA pode escrever dentro de Ferdium.app, sob pena de quebrar o selo
-# em _CodeSignature/CodeResources (macOS recusa o app como "damaged").
+# Nada pode escrever dentro de Ferdium.app a partir daqui.
 echo "=== confere o selo da assinatura"
 python3 build-helpers/check-macos-seal.py "$APP"
 echo "=== verifica bundle (pos-assinatura)"
@@ -73,7 +89,7 @@ dmg "$REPO/$OUTDIR/base.iso" "$REPO/$OUTDIR/Ferdium-mac-$VERSION-arm64.dmg"
 rm -f "$REPO/$OUTDIR/base.iso"
 
 echo "=== confere o DMG final (extrai e valida de novo)"
-FINAL=/tmp/final-check  # dentro do container: nao usar o bind mount, que fica lento
+FINAL=/tmp/final-check
 rm -rf "$FINAL"; mkdir -p "$FINAL"
 cd "$FINAL" && 7z x "$REPO/$OUTDIR/Ferdium-mac-$VERSION-arm64.dmg" >/dev/null
 python3 "$REPO/build-helpers/check-macos-seal.py" "$FINAL/Ferdium.app"
