@@ -47,13 +47,18 @@ rm -rf "$REPO/$OUTDIR"
 echo "=== build do app (mac dir arm64)"
 pnpm build --mac dir --arm64 -c.directories.output="$OUTDIR"
 
-echo "=== corrige/garante o indice do app.asar"
+echo "=== corrige/garante o indice do app.asar (ANTES de assinar)"
 python3 build-helpers/mac-sqlite-binding.py "$APP" "$CACHE/$BIN_NAME/node_sqlite3.node"
 echo "=== verifica bundle (pre-assinatura)"
 python3 build-helpers/verify-mac-bundle.py "$APP"
 
 echo "=== assinatura ad-hoc"
 rcodesign sign "$APP"
+
+# Daqui para frente NADA pode escrever dentro de Ferdium.app, sob pena de quebrar o selo
+# em _CodeSignature/CodeResources (macOS recusa o app como "damaged").
+echo "=== confere o selo da assinatura"
+python3 build-helpers/check-macos-seal.py "$APP"
 echo "=== verifica bundle (pos-assinatura)"
 python3 build-helpers/verify-mac-bundle.py "$APP"
 
@@ -67,6 +72,12 @@ genisoimage -quiet -R -D -V Ferdium -o "$REPO/$OUTDIR/base.iso" "$STAGE"
 dmg "$REPO/$OUTDIR/base.iso" "$REPO/$OUTDIR/Ferdium-mac-$VERSION-arm64.dmg"
 rm -f "$REPO/$OUTDIR/base.iso"
 
+echo "=== confere o DMG final (extrai e valida de novo)"
+FINAL=/tmp/final-check  # dentro do container: nao usar o bind mount, que fica lento
+rm -rf "$FINAL"; mkdir -p "$FINAL"
+cd "$FINAL" && 7z x "$REPO/$OUTDIR/Ferdium-mac-$VERSION-arm64.dmg" >/dev/null
+python3 "$REPO/build-helpers/check-macos-seal.py" "$FINAL/Ferdium.app"
+python3 "$REPO/build-helpers/verify-mac-bundle.py" "$FINAL/Ferdium.app"
+
 echo "=== resultado"
 ls -lh "$REPO/$OUTDIR/Ferdium-mac-$VERSION-arm64.dmg"
-file "$REPO/$OUTDIR/Ferdium-mac-$VERSION-arm64.dmg"
